@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "deepseek",
+  "name": "DeepSeek",
+  "version": "0.0.1",
+  "entry": "plugin.js",
+  "icon": "icon.svg",
+  "brandColor": "#4D6BFE",
+  "links": [
+    { "label": "Console", "url": "https://platform.deepseek.com/" },
+    { "label": "Docs", "url": "https://api-docs.deepseek.com/" }
+  ],
+  "lines": [
+    { "type": "text", "label": "Balance", "scope": "overview", "primaryOrder": 1 },
+    { "type": "badge", "label": "Status", "scope": "overview" },
+    { "type": "text", "label": "Topped up", "scope": "detail" },
+    { "type": "text", "label": "Granted", "scope": "detail" }
+  ]
+}
