@@ -122,7 +122,7 @@
       lines.push(ctx.line.badge({ label: "Status", text: "No usage data", color: "#a3a3a3" }))
     }
 
-    return { lines: lines }
+    return { plan: "Pay-per-use", lines: lines }
   }
 
   globalThis.__openusage_plugin = { id: "deepseek", probe: probe }

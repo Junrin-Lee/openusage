@@ -7,8 +7,8 @@
   "icon": "icon.svg",
   "brandColor": "#4D6BFE",
   "links": [
-    { "label": "Console", "url": "https://platform.deepseek.com/" },
-    { "label": "Docs", "url": "https://api-docs.deepseek.com/" }
+    { "label": "Usage", "url": "https://platform.deepseek.com/usage" },
+    { "label": "Keys", "url": "https://platform.deepseek.com/api_keys" }
   ],
   "lines": [
     { "type": "text", "label": "Balance", "scope": "overview", "primaryOrder": 1 },
