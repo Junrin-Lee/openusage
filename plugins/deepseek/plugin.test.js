@@ -90,7 +90,7 @@ describe("deepseek plugin", () => {
     const plugin = await loadPlugin()
     const result = plugin.probe(ctx)
 
-    expect(result.plan).toBe("Pay-per-use")
+    expect(result.plan).toBe("Paid")
 
     const balance = result.lines.find((l) => l.label === "Balance")
     expect(balance).toBeTruthy()
