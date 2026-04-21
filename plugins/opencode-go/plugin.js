@@ -4,11 +4,19 @@
   const DB_PATH = "~/.local/share/opencode/opencode.db";
   const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
   const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+  const MONTHLY_DISPLAY_MS = 30 * 24 * 60 * 60 * 1000;
   const LIMITS = {
     session: 12,
     weekly: 30,
     monthly: 60,
   };
+
+  const REMOTE_URL = "https://opencode.ai/_server";
+  const REMOTE_HASH_DEFAULT =
+    "c7389bd0e731f80f49593e5ee53835475f4e28594dd6bd83eb229bab753498cd";
+  const REMOTE_INSTANCE = "server-fn:11";
+  const REMOTE_USAGE_RE =
+    /(rollingUsage|weeklyUsage|monthlyUsage):\$R\[\d+\]=\{status:"([^"]+)",resetInSec:(\d+),usagePercent:(\d+)\}/g;
 
   const HISTORY_EXISTS_SQL = `
     SELECT 1 AS present
@@ -259,24 +267,192 @@
     ];
   }
 
+  function loadEnvString(ctx, name) {
+    try {
+      const value = ctx.host.env.get(name);
+      if (typeof value !== "string") return null;
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    } catch (e) {
+      ctx.host.log.warn("env read failed for " + name + ": " + String(e));
+      return null;
+    }
+  }
+
+  function loadRemoteConfig(ctx) {
+    // OPENCODE_USAGE_* prefix (not bare OPENCODE_*) — bare names collide with
+    // the opencode CLI's own config env scan and can break its startup.
+    let cookie = loadEnvString(ctx, "OPENCODE_USAGE_AUTH_COOKIE");
+    if (!cookie) return null;
+    if (cookie.indexOf("auth=") === 0) cookie = cookie.slice(5).trim();
+    if (!cookie) return null;
+
+    const wid = loadEnvString(ctx, "OPENCODE_USAGE_WORKSPACE_ID");
+    if (!wid) return null;
+
+    const hashOverride = loadEnvString(ctx, "OPENCODE_USAGE_ENDPOINT_ID");
+    return {
+      cookie: cookie,
+      wid: wid,
+      hash: hashOverride || REMOTE_HASH_DEFAULT,
+    };
+  }
+
+  function buildUsageUrl(hash, wid) {
+    const args = JSON.stringify({
+      t: { t: 9, i: 0, l: 1, a: [{ t: 1, s: wid }], o: 0 },
+      f: 31,
+      m: [],
+    });
+    return (
+      REMOTE_URL +
+      "?id=" +
+      encodeURIComponent(hash) +
+      "&args=" +
+      encodeURIComponent(args)
+    );
+  }
+
+  function parseUsageBody(body) {
+    if (typeof body !== "string" || !body) return null;
+    REMOTE_USAGE_RE.lastIndex = 0;
+    const out = {};
+    let m;
+    while ((m = REMOTE_USAGE_RE.exec(body)) !== null) {
+      const resetInSec = Number(m[3]);
+      const usagePercent = Number(m[4]);
+      if (!Number.isFinite(resetInSec) || !Number.isFinite(usagePercent))
+        continue;
+      out[m[1]] = { status: m[2], resetInSec: resetInSec, usagePercent: usagePercent };
+    }
+    if (!out.rollingUsage || !out.weeklyUsage || !out.monthlyUsage) return null;
+    return out;
+  }
+
+  function fetchRemoteUsage(ctx, config) {
+    let resp;
+    try {
+      resp = ctx.util.request({
+        method: "GET",
+        url: buildUsageUrl(config.hash, config.wid),
+        headers: {
+          Cookie: "auth=" + config.cookie,
+          Accept: "*/*",
+          "x-server-id": config.hash,
+          "x-server-instance": REMOTE_INSTANCE,
+        },
+        timeoutMs: 10000,
+      });
+    } catch (e) {
+      ctx.host.log.warn("opencode-go remote request exception: " + String(e));
+      return { ok: false, reason: "network" };
+    }
+
+    if (!resp || typeof resp.status !== "number") {
+      return { ok: false, reason: "network" };
+    }
+    if (resp.status === 302 || resp.status === 303) {
+      return { ok: false, reason: "cookie" };
+    }
+    if (ctx.util.isAuthStatus(resp.status)) {
+      return { ok: false, reason: "cookie" };
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+      return { ok: false, reason: "http" };
+    }
+
+    const parsed = parseUsageBody(resp.bodyText);
+    if (!parsed) {
+      const body = typeof resp.bodyText === "string" ? resp.bodyText : "";
+      if (/not associated with a workspace/i.test(body)) {
+        return { ok: false, reason: "workspace" };
+      }
+      return { ok: false, reason: "parse" };
+    }
+    return { ok: true, data: parsed };
+  }
+
+  function clampPercentInt(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.round(Math.max(0, Math.min(100, value)) * 10) / 10;
+  }
+
+  function buildRemoteLines(ctx, data, nowMs) {
+    function toLine(label, key, periodMs) {
+      const d = data[key];
+      return ctx.line.progress({
+        label: label,
+        used: clampPercentInt(d.usagePercent),
+        limit: 100,
+        format: { kind: "percent" },
+        resetsAt: toIso(nowMs + d.resetInSec * 1000),
+        periodDurationMs: periodMs,
+      });
+    }
+    return [
+      toLine("Session", "rollingUsage", FIVE_HOURS_MS),
+      toLine("Weekly", "weeklyUsage", WEEK_MS),
+      toLine("Monthly", "monthlyUsage", MONTHLY_DISPLAY_MS),
+    ];
+  }
+
+  function remoteWarningBadge(ctx, reason) {
+    const text =
+      reason === "cookie"
+        ? "Re-paste OPENCODE_USAGE_AUTH_COOKIE - using local est."
+        : reason === "workspace"
+          ? "Fix OPENCODE_USAGE_WORKSPACE_ID - using local est."
+          : reason === "parse"
+          ? "Remote schema changed - using local est."
+          : reason === "network"
+            ? "Remote unreachable - using local est."
+            : "Remote unavailable - using local est.";
+    return ctx.line.badge({ label: "Truth", text: text, color: "#f59e0b" });
+  }
+
+  function buildLocalLines(ctx, history, nowMs) {
+    if (history.ok) {
+      const rowsResult = loadHistory(ctx);
+      if (rowsResult.ok) {
+        return buildProgressLines(ctx, rowsResult.rows, nowMs);
+      }
+    }
+    return buildSoftEmptyLines(ctx);
+  }
+
   function probe(ctx) {
     const authKey = loadAuthKey(ctx);
     const history = hasHistory(ctx);
-    const detected = !!authKey || (history.ok && history.present);
+    const remoteConfig = loadRemoteConfig(ctx);
+    const detected =
+      !!authKey || (history.ok && history.present) || !!remoteConfig;
 
     if (!detected) {
       throw "OpenCode Go not detected. Log in with OpenCode Go or use it locally first.";
     }
 
+    if (remoteConfig) {
+      const remote = fetchRemoteUsage(ctx, remoteConfig);
+      if (remote.ok) {
+        return {
+          plan: "Go",
+          lines: buildRemoteLines(ctx, remote.data, readNowMs()),
+        };
+      }
+      const badge = remoteWarningBadge(ctx, remote.reason);
+      return {
+        plan: "Go",
+        lines: [badge].concat(buildLocalLines(ctx, history, readNowMs())),
+      };
+    }
+
     if (!history.ok) {
       return { plan: "Go", lines: buildSoftEmptyLines(ctx) };
     }
-
     const rowsResult = loadHistory(ctx);
     if (!rowsResult.ok) {
       return { plan: "Go", lines: buildSoftEmptyLines(ctx) };
     }
-
     return {
       plan: "Go",
       lines: buildProgressLines(ctx, rowsResult.rows, readNowMs()),

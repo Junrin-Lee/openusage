@@ -263,4 +263,257 @@ describe("opencode-go plugin", () => {
       ],
     });
   });
+
+  describe("remote truth (cookie + workspace)", () => {
+    const DEFAULT_HASH =
+      "c7389bd0e731f80f49593e5ee53835475f4e28594dd6bd83eb229bab753498cd";
+    // Synthetic fixtures. Do NOT paste real workspace ids / cookies here.
+    const WORKSPACE = "wrk_01TESTTESTTESTTESTTESTTEST";
+    const COOKIE_VALUE = "Fe26.2**" + "a".repeat(64);
+
+    const SUCCESS_BODY =
+      ';0x00000128;((self.$R=self.$R||{})["server-fn:11"]=[],' +
+      '($R=>$R[0]={mine:!0,useBalance:!1,' +
+      'rollingUsage:$R[1]={status:"ok",resetInSec:15522,usagePercent:0},' +
+      'weeklyUsage:$R[2]={status:"ok",resetInSec:212775,usagePercent:15},' +
+      'monthlyUsage:$R[3]={status:"ok",resetInSec:2230308,usagePercent:7}' +
+      '})($R["server-fn:11"]))';
+
+    function setEnv(ctx, map) {
+      ctx.host.env.get.mockImplementation((name) => map[name] ?? null);
+    }
+
+    function expectUsageRequest(call) {
+      const opts = call[0];
+      // GET, not POST: SolidStart server-fns treat POST as a mutation that
+      // requires workspace-member actor binding, while GET accepts the
+      // account-level actor we get from the browser auth cookie.
+      expect(opts.method).toBe("GET");
+      expect(opts.url).toContain("https://opencode.ai/_server?id=" + DEFAULT_HASH);
+      expect(opts.url).toContain("args=");
+      expect(decodeURIComponent(opts.url.split("args=")[1])).toContain(WORKSPACE);
+      expect(opts.headers.Cookie).toBe("auth=" + COOKIE_VALUE);
+      expect(opts.headers["x-server-id"]).toBe(DEFAULT_HASH);
+      expect(opts.headers["x-server-instance"]).toBe("server-fn:11");
+      // GET must not carry a POST body content-type
+      expect(opts.headers["content-type"]).toBeUndefined();
+      expect(opts.headers["Content-Type"]).toBeUndefined();
+    }
+
+    it("fetches remote usage and returns progress lines from server values", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-04-17T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 200, bodyText: SUCCESS_BODY });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.plan).toBe("Go");
+      expect(result.lines.map((l) => l.label)).toEqual(["Session", "Weekly", "Monthly"]);
+      expect(result.lines[0].used).toBe(0);
+      expect(result.lines[1].used).toBe(15);
+      expect(result.lines[2].used).toBe(7);
+
+      expect(result.lines[0].resetsAt).toBe(
+        new Date(Date.parse("2026-04-17T12:00:00.000Z") + 15522 * 1000).toISOString(),
+      );
+      expect(result.lines[1].resetsAt).toBe(
+        new Date(Date.parse("2026-04-17T12:00:00.000Z") + 212775 * 1000).toISOString(),
+      );
+      expect(result.lines[2].resetsAt).toBe(
+        new Date(Date.parse("2026-04-17T12:00:00.000Z") + 2230308 * 1000).toISOString(),
+      );
+
+      expect(ctx.host.http.request).toHaveBeenCalledTimes(1);
+      expectUsageRequest(ctx.host.http.request.mock.calls[0]);
+    });
+
+    it("strips leading 'auth=' if the user pastes the full cookie string", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-04-17T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: "auth=" + COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 200, bodyText: SUCCESS_BODY });
+
+      const plugin = await loadPlugin();
+      plugin.probe(ctx);
+
+      expect(ctx.host.http.request.mock.calls[0][0].headers.Cookie).toBe(
+        "auth=" + COOKIE_VALUE,
+      );
+    });
+
+    it("falls back to local with warning badge on 302 (cookie expired)", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-03-06T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, [
+        { createdMs: Date.parse("2026-03-06T11:00:00.000Z"), cost: 3 },
+      ]);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 302, bodyText: "" });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.lines[0]).toEqual({
+        type: "badge",
+        label: "Truth",
+        text: "Re-paste OPENCODE_USAGE_AUTH_COOKIE - using local est.",
+        color: "#f59e0b",
+      });
+      expect(result.lines.slice(1).map((l) => l.label)).toEqual([
+        "Session",
+        "Weekly",
+        "Monthly",
+      ]);
+      expect(result.lines[1].used).toBe(25);
+    });
+
+    it("falls back with 'schema changed' badge when the body fails to parse", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-03-06T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({
+        status: 200,
+        bodyText: "something totally different",
+      });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.lines[0]).toMatchObject({
+        type: "badge",
+        label: "Truth",
+        text: "Remote schema changed - using local est.",
+      });
+    });
+
+    it("falls back with 'unreachable' badge when the request throws", async () => {
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockImplementation(() => {
+        throw new Error("connection reset");
+      });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.lines[0]).toMatchObject({
+        type: "badge",
+        label: "Truth",
+        text: "Remote unreachable - using local est.",
+      });
+    });
+
+    it("falls back with 'unavailable' badge on 5xx", async () => {
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 500, bodyText: "HTTPError" });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.lines[0]).toMatchObject({
+        type: "badge",
+        label: "Truth",
+        text: "Remote unavailable - using local est.",
+      });
+    });
+
+    it("enables even when neither auth.json nor local history exists, if remote config is set", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-04-17T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 200, bodyText: SUCCESS_BODY });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(result.plan).toBe("Go");
+      expect(result.lines.map((l) => l.label)).toEqual(["Session", "Weekly", "Monthly"]);
+      expect(result.lines[1].used).toBe(15);
+    });
+
+    it("honors OPENCODE_USAGE_ENDPOINT_ID override for the hash", async () => {
+      const OVERRIDE_HASH = "a".repeat(64);
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, []);
+      setEnv(ctx, {
+        OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE,
+        OPENCODE_USAGE_WORKSPACE_ID: WORKSPACE,
+        OPENCODE_USAGE_ENDPOINT_ID: OVERRIDE_HASH,
+      });
+      ctx.host.http.request.mockReturnValue({ status: 200, bodyText: SUCCESS_BODY });
+
+      const plugin = await loadPlugin();
+      plugin.probe(ctx);
+
+      const call = ctx.host.http.request.mock.calls[0][0];
+      expect(call.url).toContain("id=" + OVERRIDE_HASH);
+      expect(call.headers["x-server-id"]).toBe(OVERRIDE_HASH);
+    });
+
+    it("skips remote entirely when only one of cookie/workspace is set", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-03-06T12:00:00.000Z"));
+
+      const ctx = makeCtx();
+      setAuth(ctx);
+      setHistoryQuery(ctx, [
+        { createdMs: Date.parse("2026-03-06T11:00:00.000Z"), cost: 3 },
+      ]);
+      setEnv(ctx, { OPENCODE_USAGE_AUTH_COOKIE: COOKIE_VALUE });
+
+      const plugin = await loadPlugin();
+      const result = plugin.probe(ctx);
+
+      expect(ctx.host.http.request).not.toHaveBeenCalled();
+      expect(result.lines.map((l) => l.label)).toEqual(["Session", "Weekly", "Monthly"]);
+      expect(result.lines[0].used).toBe(25);
+    });
+  });
 });
